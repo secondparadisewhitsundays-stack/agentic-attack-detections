@@ -1,0 +1,31 @@
+{
+ "catalog_status": 200,
+ "catalog_raw": "OK\r\n",
+ "tests": {
+  "openai/gpt-4.1-mini": {
+   "status": 200,
+   "body": "OK\r\n",
+   "limits": {}
+  },
+  "meta/llama-3.3-70b-instruct": {
+   "status": 200,
+   "body": "OK\r\n",
+   "limits": {}
+  },
+  "mistral-ai/mistral-small-2503": {
+   "status": 200,
+   "body": "OK\r\n",
+   "limits": {}
+  },
+  "deepseek/deepseek-v3-0324": {
+   "status": 200,
+   "body": "OK\r\n",
+   "limits": {}
+  },
+  "microsoft/phi-4": {
+   "status": 200,
+   "body": "OK\r\n",
+   "limits": {}
+  }
+ }
+}
