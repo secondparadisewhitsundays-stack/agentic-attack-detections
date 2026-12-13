@@ -1,0 +1,176 @@
+name: author-scan
+# Pulls profiles, following lists and recently pushed repos for the authors
+# behind the Rogue AI hackathon literature, plus a second hop over the people
+# they follow. Read-only on GitHub data; writes results to this branch only.
+on:
+  workflow_dispatch:
+  push:
+    branches: [author-scan]
+    paths: ['.github/workflows/author-scan.yml']
+permissions:
+  contents: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan authors
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, time, urllib.request, urllib.parse
+          TOK = os.environ["GH_TOKEN"]
+          def api(path):
+              url = path if path.startswith("http") else "https://api.github.com/" + path
+              for attempt in range(4):
+                  req = urllib.request.Request(url, headers={
+                      "Authorization": "Bearer " + TOK,
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "author-scan"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return None
+                      if e.code in (403, 429):
+                          time.sleep(30 * (attempt + 1)); continue
+                      return None
+                  except Exception:
+                      time.sleep(5)
+              return None
+
+          def all_pages(path, cap=300):
+              out, page = [], 1
+              while len(out) < cap:
+                  sep = "&" if "?" in path else "?"
+                  chunk = api(f"{path}{sep}per_page=100&page={page}")
+                  if not chunk: break
+                  out += chunk
+                  if len(chunk) < 100: break
+                  page += 1
+              return out
+
+          # Seed authors: NeurIPS 2026 + 2026 security venues on prompt
+          # injection / agent attribution / evidence poisoning.
+          SEEDS = {
+            # Gray Swan / NeurIPS 2026 IPI review
+            "YixiongHao": "NeurIPS26 IPI defenses review (1st author)",
+            "Reapor-Yurnero": "Xiaohan Fu (inferred) - Imprompter, ipi_arena_os",
+            "nwinter": "Nick Winter, Gray Swan",
+            "mattmdjaga": "ipi_arena_os committer",
+            "andyzoujm": "Andy Zou, Gray Swan",
+            "allansuresh": "followed by Yixiong Hao",
+            "yeedrag": "followed by Yixiong Hao",
+            # ETH SPY Lab / Google (AgentDojo, CaMeL, UCM, Attacker Moves Second)
+            "dedeswim": "Edoardo Debenedetti",
+            "ftramer": "Florian Tramer",
+            "nkristina": "Kristina Nikolic, UCM",
+            "javirandor": "Javier Rando",
+            "jagielski": "Matthew Jagielski",
+            "carlini": "Nicholas Carlini",
+            "Eric-Wallace": "Eric Wallace",
+            "chawins": "Chawin Sitawarin",
+            "iliaishacked": "Ilia Shumailov, CaMeL / multi-CaMeL",
+            "nickboucher": "Bad Characters / Trojan Source",
+            "npapernot": "Nicolas Papernot",
+            # PSU Jia group / Duke Gong group (TracLLM, AttnTrace, AgentWatcher, PIArena, PromptLocate)
+            "jinyuan-jia": "Jinyuan Jia",
+            "sleeepeer": "Runpeng Geng",
+            "Wang-Yanting": "Yanting Wang",
+            "weizou52": "Wei Zou, PIShield",
+            "liu00222": "Yupei Liu, Open-Prompt-Injection / PromptLocate",
+            "Unispac": "Xiangyu Qi",
+            # Attribution / fingerprinting
+            "KabakaWilliam": "Known By Their Actions",
+          }
+          # Names to resolve to handles via user search
+          NAMES = ["Neil Gong", "Isadora White", "Rishika Bhagwatkar",
+                   "Sarthak Choudhary", "Somesh Jha", "Milad Nasr",
+                   "Vaishnavi Gudur", "Haochuan Wang", "Mateusz Dziemian",
+                   "Maxwell Lin", "Zhan Qin", "Yiming Li", "Lynnette Ng",
+                   "Nenad Tomasev", "Konstantin Korolev", "Dmitrii Kharlapenko",
+                   "Egor Zverev", "Chong Xiang", "Yuan Tian", "Jie Zhang"]
+          resolved = {}
+          for n in NAMES:
+              q = urllib.parse.quote(f'fullname:"{n}"')
+              r = api(f"search/users?q={q}&per_page=3")
+              resolved[n] = [u["login"] for u in (r or {}).get("items", [])]
+              time.sleep(2.5)  # search API: 30/min
+
+          KW = re.compile(r"inject|prompt|agent|attack|adversar|jailbreak|"
+                          r"poison|secur|safety|attribut|trace|red.?team|"
+                          r"defen|privacy|backdoor|llm|benchmark|guard", re.I)
+
+          def profile(login, n_repos=8):
+              u = api(f"users/{login}") or {}
+              repos = api(f"users/{login}/repos?sort=pushed&per_page={n_repos}") or []
+              return {
+                "login": login, "name": u.get("name"), "bio": u.get("bio"),
+                "company": u.get("company"), "blog": u.get("blog"),
+                "followers": u.get("followers"), "following": u.get("following"),
+                "recent_repos": [{
+                    "name": r["name"], "desc": r.get("description"),
+                    "pushed_at": r.get("pushed_at"), "stars": r.get("stargazers_count"),
+                    "fork": r.get("fork")} for r in repos],
+              }
+
+          out = {"seeds": {}, "resolved_names": resolved, "second_hop": {}}
+          follow_count = {}
+          for login, note in SEEDS.items():
+              p = profile(login)
+              p["note"] = note
+              fl = all_pages(f"users/{login}/following")
+              p["following_list"] = [f["login"] for f in fl]
+              for f in p["following_list"]:
+                  follow_count[f] = follow_count.get(f, 0) + 1
+              # recent public activity (pushes, PRs, issues) - last 90 days max
+              ev = api(f"users/{login}/events/public?per_page=30") or []
+              p["recent_events"] = [{
+                  "type": e["type"], "repo": e["repo"]["name"],
+                  "at": e["created_at"]} for e in ev]
+              out["seeds"][login] = p
+              print("seed", login, len(p["following_list"]), flush=True)
+
+          # Second hop: everyone the seeds follow (dedup), profile + 4 repos
+          for login in sorted(follow_count, key=lambda k: -follow_count[k]):
+              if login in SEEDS: continue
+              p = profile(login, n_repos=4)
+              p["followed_by_n_seeds"] = follow_count[login]
+              blob = " ".join([p.get("bio") or "", p.get("company") or ""] +
+                              [(r["name"] or "") + " " + (r["desc"] or "") for r in p["recent_repos"]])
+              p["relevant"] = bool(KW.search(blob))
+              out["second_hop"][login] = p
+
+          os.makedirs("author-scan", exist_ok=True)
+          json.dump(out, open("author-scan/results.json", "w"), ensure_ascii=False, indent=1)
+
+          # Human-readable summary
+          L = ["# Author scan", ""]
+          for login, p in out["seeds"].items():
+              L.append(f"## {login} ({p['note']})")
+              L.append(f"- name: {p['name']} | bio: {p['bio']} | company: {p['company']}")
+              L.append(f"- follows {len(p['following_list'])}: " + ", ".join(p["following_list"][:60]))
+              for r in p["recent_repos"][:6]:
+                  L.append(f"  - repo {r['name']} ({(r['pushed_at'] or '')[:10]}, *{r['stars']}) {r['desc'] or ''}")
+              L.append("")
+          L += ["# Second hop: relevant people the seeds follow", ""]
+          hop = sorted(out["second_hop"].values(), key=lambda p: -p["followed_by_n_seeds"])
+          for p in hop:
+              if not p["relevant"]: continue
+              rs = "; ".join(f"{r['name']} ({(r['pushed_at'] or '')[:10]})" for r in p["recent_repos"][:3])
+              L.append(f"- {p['login']} ({p['name']}) followed by {p['followed_by_n_seeds']} seeds | {p['bio'] or ''} | {rs}")
+          L += ["", "# Name -> handle search", ""]
+          for n, h in resolved.items():
+              L.append(f"- {n}: {', '.join(h) or '(none)'}")
+          open("author-scan/SUMMARY.md", "w").write("\n".join(L))
+          PY
+      - name: Commit results
+        run: |
+          git config user.name "author-scan-bot"
+          git config user.email "author-scan-bot@users.noreply.github.com"
+          git add author-scan
+          git commit -m "author scan results" || echo "nothing to commit"
+          git push
